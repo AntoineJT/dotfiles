@@ -13,7 +13,7 @@ cask "wine-stable" # needs rosetta2
 
 # Appearance
 cask "stats" # system monitoring widgets
-cask "thaw" # menu bar replacement
+cask "thaw@beta" # menu bar replacement, requires beta for golden gate support
 # NOTE to retry later, when deezer will be supported
 # cask "TheBoredTeam/boring-notch/boring-notch" # notch "dynamic island"
 
