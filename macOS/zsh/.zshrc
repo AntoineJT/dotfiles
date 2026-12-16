@@ -76,3 +76,12 @@ eval "$(starship init zsh)"
 function title () {
     echo -n -e "\033]0;${1:-zsh}\007"
 }
+
+# Toggle system sleep, lid closed included
+function toggle_sleep () {
+    if pmset -g | grep -qE 'SleepDisabled[[:space:]]+1'; then
+        sudo pmset -a disablesleep 0 && echo "Sleep enabled"
+    else
+        sudo pmset -a disablesleep 1 && echo "Sleep disabled"
+    fi
+}
