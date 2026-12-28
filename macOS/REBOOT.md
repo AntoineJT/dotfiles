@@ -2,10 +2,12 @@
 
 | Cas | Ce qui s'en charge | À faire |
 |---|---|---|
-| WezTerm quitté (Cmd+Q) puis relancé | le multiplexeur de WezTerm | rien, les process ont continué |
-| Reboot ou crash du Mac | `reboot-snapshot`, lancé toutes les 5 minutes par launchd | `reboot-snapshot restore` |
+| WezTerm quitté (Cmd+Q) puis relancé | `reboot-snapshot`, lancé toutes les 5 minutes par launchd | `reboot-snapshot restore latest` |
+| Reboot ou crash du Mac | le même | `reboot-snapshot restore` |
 
-Fermer un onglet le supprime vraiment : seul Cmd+Q garde tout.
+Cmd+Q arrête les process des onglets. Les conversations Claude restent sur le disque, mais
+un onglet ouvert depuis le dernier passage (5 minutes au plus) manque au snapshot : lancer
+`reboot-snapshot dump` avant de quitter pour tout avoir.
 
 ## Après un reboot
 
@@ -75,9 +77,12 @@ Après une modification du modèle : `macOS/load-agent.sh $A` (ou `make`).
 
 ## Multiplexeur
 
+WezTerm ne l'utilise plus par défaut : une fenêtre qui se reconnecte à plus d'une vingtaine
+d'onglets les affiche vides et ignore le clavier (20 passent, 22 non, WezTerm 20240203).
+Il reste disponible à la demande :
+
 ```sh
-wezterm connect unix                             # rouvrir une fenêtre sur les onglets
-wezterm start --always-new-process               # ouvrir WezTerm sans le multiplexeur
+wezterm connect unix                             # ouvrir une fenêtre sur le serveur
 wezterm cli --prefer-mux --no-auto-start list    # ce que tient le serveur
 pkill -f wezterm-mux-server                      # arrêter le serveur : ferme TOUS les onglets
 ```
