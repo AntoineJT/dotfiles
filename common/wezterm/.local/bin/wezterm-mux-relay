@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Relay between a WezTerm window and its multiplexer server (`proxy_command`).
+
+Connected directly, a window attaching to more than about 20 tabs shows them empty
+and ignores the keyboard: window and server each block writing to a full socket that
+the other is not reading. This relay always reads, whatever the other side does.
+To drop once https://github.com/wezterm/wezterm/pull/7771 is released.
+
+Starts the server when it is not running: WezTerm does not with `proxy_command`.
+"""
+import os, queue, shutil, socket, subprocess, sys, threading, time
+from pathlib import Path
+
+SOCK = Path.home() / ".local/share/wezterm/sock"  # default socket of `unix_domains`
+APP = "/Applications/WezTerm.app/Contents/MacOS/wezterm-mux-server"
+START_TIMEOUT = 15
+
+
+def connect(path):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(str(path))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def connect_or_start(path):
+    try:
+        return connect(path)
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    # stdout carries the protocol: the server must not inherit it.
+    subprocess.run([shutil.which("wezterm-mux-server") or APP, "--daemonize"],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+    deadline = time.monotonic() + START_TIMEOUT
+    while True:
+        try:
+            return connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
+def pump(read, write, done):
+    """Copy until end of file. The unbounded queue is the point: reading never waits for writing."""
+    q = queue.Queue()
+
+    def writer():
+        try:
+            while True:
+                data = q.get()
+                if not data:
+                    break
+                write(data)
+        except OSError:
+            pass  # the other side is gone
+        done()
+
+    threading.Thread(target=writer, daemon=True).start()
+    data = True
+    while data:
+        try:
+            data = read(65536)
+        except OSError:
+            data = b""
+        q.put(data)
+
+
+def write_stdout(data):
+    while data:
+        data = data[os.write(1, data):]
+
+
+def main():
+    server = connect_or_start(sys.argv[1] if len(sys.argv) > 1 else SOCK)
+    closed = threading.Event()
+    threading.Thread(target=pump, args=(lambda n: os.read(0, n), server.sendall, closed.set),
+                     daemon=True).start()
+    threading.Thread(target=pump, args=(server.recv, write_stdout, closed.set), daemon=True).start()
+    closed.wait()  # either side closing ends the connection
+
+
+if __name__ == "__main__":
+    main()

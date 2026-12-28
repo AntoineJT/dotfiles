@@ -2,12 +2,10 @@
 
 | Cas | Ce qui s'en charge | À faire |
 |---|---|---|
-| WezTerm quitté (Cmd+Q) puis relancé | `reboot-snapshot`, lancé toutes les 5 minutes par launchd | `reboot-snapshot restore latest` |
-| Reboot ou crash du Mac | le même | `reboot-snapshot restore` |
+| WezTerm quitté (Cmd+Q) puis relancé | le multiplexeur de WezTerm | rien, les process ont continué |
+| Reboot ou crash du Mac | `reboot-snapshot`, lancé toutes les 5 minutes par launchd | `reboot-snapshot restore` |
 
-Cmd+Q arrête les process des onglets. Les conversations Claude restent sur le disque, mais
-un onglet ouvert depuis le dernier passage (5 minutes au plus) manque au snapshot : lancer
-`reboot-snapshot dump` avant de quitter pour tout avoir.
+Fermer un onglet le supprime vraiment : seul Cmd+Q garde tout.
 
 ## Après un reboot
 
@@ -77,12 +75,14 @@ Après une modification du modèle : `macOS/load-agent.sh $A` (ou `make`).
 
 ## Multiplexeur
 
-WezTerm ne l'utilise plus par défaut : une fenêtre qui se reconnecte à plus d'une vingtaine
-d'onglets les affiche vides et ignore le clavier (20 passent, 22 non, WezTerm 20240203).
-Il reste disponible à la demande :
+La fenêtre passe par un relais, `wezterm-mux-relay` (`proxy_command` dans `wezterm.lua`).
+Sans lui, au-delà de 20 onglets, elle les affiche vides et ignore le clavier : la fenêtre
+et le serveur se bloquent mutuellement (WezTerm 20240203). Il sera inutile quand
+https://github.com/wezterm/wezterm/pull/7771 sera publié. Il démarre aussi le serveur.
 
 ```sh
-wezterm connect unix                             # ouvrir une fenêtre sur le serveur
+wezterm connect unix                             # rouvrir une fenêtre sur les onglets
+wezterm start --always-new-process               # ouvrir WezTerm sans le multiplexeur
 wezterm cli --prefer-mux --no-auto-start list    # ce que tient le serveur
 pkill -f wezterm-mux-server                      # arrêter le serveur : ferme TOUS les onglets
 ```
@@ -95,5 +95,5 @@ le snapshot d'avant un reboot récent.
 ## Tests
 
 ```sh
-python3 -m unittest tests/reboot_snapshot_test.py   # depuis la racine du dépôt
+python3 -m unittest tests/*_test.py   # depuis la racine du dépôt
 ```

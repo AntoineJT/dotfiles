@@ -39,10 +39,14 @@ config.colors = {
 config.font = wezterm.font('FiraCode Nerd Font Mono')
 config.font_size = 14
 
--- Background server, only on demand (`wezterm connect unix`). Not the default:
--- a window reconnecting to more than about 20 tabs shows them empty and ignores
--- the keyboard (WezTerm 20240203). To get tabs back: see macOS/REBOOT.md
-config.unix_domains = { { name = 'unix' } }
+-- Tabs live in a background server: quitting WezTerm (Cmd+Q) and reopening it
+-- brings them back, processes included. Reboots: see macOS/REBOOT.md
+-- The relay is needed past about 20 tabs: without it they come back empty.
+config.unix_domains = { {
+    name = 'unix',
+    proxy_command = { os.getenv('HOME') .. '/.local/bin/wezterm-mux-relay' },
+} }
+config.default_gui_startup_args = { 'connect', 'unix' }
 
 config.window_decorations = "RESIZE"
 config.hide_tab_bar_if_only_one_tab = true
