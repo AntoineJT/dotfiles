@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Modèle : le Makefile remplace @HOME@, que launchd ne sait pas développer. Voir REBOOT.md -->
+<!-- Modèle : load-agent.sh remplace @HOME@, que launchd ne sait pas développer
+     (EnableGlobbing ne développe pas ~ non plus : le lancement échoue, code 78). Voir REBOOT.md -->
 <plist version="1.0"><dict>
   <key>Label</key><string>com.antoinejt.reboot-snapshot</string>
   <!-- Le script en premier : c'est le nom que les réglages macOS affichent. Il écrit son journal lui-même. -->
