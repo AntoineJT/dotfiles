@@ -1,5 +1,5 @@
 """Tests for macOS/bin/.local/bin/reboot-snapshot.  Run: python3 -m unittest tests/reboot_snapshot_test.py"""
-import importlib.util, io, json, subprocess, sys, tempfile, time, unittest
+import argparse, importlib.util, io, json, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -27,9 +27,11 @@ class Env(unittest.TestCase):
         self.panes, self.ps = [], {}  # pid -> (tty, args, lstart)
         self.spawned, self.fail_spawn = [], set()
         for name, val in [("CLAUDE_SESSIONS", self.sessions_dir), ("CLAUDE_PROJECTS", self.tmp / "projects"),
-                          ("STATE", self.state), ("FF_ROOT", self.tmp / "ff"), ("HOME", self.tmp)]:
+                          ("STATE", self.state), ("MUX_SOCK", self.tmp / "sock"), ("FF_ROOT", self.tmp / "ff"), ("HOME", self.tmp)]:
             p = mock.patch.object(rs, name, val); p.start(); self.addCleanup(p.stop)
-        for name, val in [("run", self.fake_run), ("wezterm", lambda: "wezterm")]:
+        self.live = set()
+        for name, val in [("run", self.fake_run), ("wezterm", lambda: "wezterm"),
+                          ("live_session_ids", lambda: self.live)]:
             p = mock.patch.object(rs, name, val); p.start(); self.addCleanup(p.stop)
         p = mock.patch.object(rs.time, "sleep", lambda s: None); p.start(); self.addCleanup(p.stop)
 
@@ -52,8 +54,9 @@ class Env(unittest.TestCase):
         return sid
 
     wezterm_fails = False
+    mux_panes = None  # None: no multiplexer server answers
 
-    def fake_run(self, cmd, env=None):
+    def fake_run(self, cmd, env=None, timeout=None):
         if cmd[:2] == ["ps", "-o"]:
             pid = int(cmd[-1])
             if pid not in self.ps:
@@ -64,7 +67,13 @@ class Env(unittest.TestCase):
                 c_locale = env is not None and env.get("LC_ALL") == "C"
                 return (lstart if c_locale else "mer. 28 oct. 16:38:55 2026") + "\n"
             return f"{tty} {args}\n"
-        if cmd[1:3] == ["cli", "list"]:
+        if cmd[0].endswith("sysctl"):
+            return "{ sec = 0, usec = 0 } Thu Jan  1 01:00:00 1970\n"
+        if cmd[1] == "cli" and "list" in cmd:
+            if env is not None and "WEZTERM_UNIX_SOCKET" in env:
+                if self.mux_panes is None:
+                    raise subprocess.CalledProcessError(1, cmd, stderr="stale socket")
+                return json.dumps(self.mux_panes)
             if self.wezterm_fails:
                 raise subprocess.CalledProcessError(1, cmd, stderr="no mux")
             return json.dumps(self.panes)
@@ -75,11 +84,11 @@ class Env(unittest.TestCase):
             return f"{100 + len(self.spawned)}\n"
         raise AssertionError(f"unexpected command {cmd}")
 
-    def dump(self):
+    def dump(self, **flags):
         out = io.StringIO()
         with redirect_stdout(out):
             try:
-                rs.cmd_dump(None)
+                rs.cmd_dump(argparse.Namespace(**flags))
                 code = 0
             except SystemExit as e:
                 code = e.code
@@ -466,6 +475,237 @@ class RestoreFirefoxTest(Env):
         for c in cmds:
             self.assertIn(profile, c, f"{c} does not target the profile")
         self.assertEqual(sum("https://b" in c for c in cmds), 1)
+
+
+class MuxTest(Env):
+    def tabs(self, snap):
+        return json.loads((snap / "wezterm.json").read_text())
+
+    def test_tabs_held_by_the_mux_are_matched_once(self):
+        self.session(1, "ttys001", "claude", name="in-mux")
+        self.session(2, "ttys002", "claude", name="gui-only")
+        self.mux_panes = [dict(self.panes[0])]
+        self.panes[0]["tty_name"] = None  # the attached window mirrors the pane without its tty
+        (self.tmp / "sock").touch()
+        _, _, snap = self.dump()
+        self.assertEqual([t.get("name") for t in self.tabs(snap)], ["in-mux", "gui-only"])
+        self.assertEqual(len({t["window_id"] for t in self.tabs(snap)}), 2,
+                         "window 0 of the mux and window 0 of the gui are distinct")
+
+    def test_closed_window_leaves_the_mux_tabs_dumpable(self):
+        self.session(1, "ttys001", "claude", name="in-mux")
+        self.mux_panes, self.wezterm_fails = list(self.panes), True
+        (self.tmp / "sock").touch()
+        code, _, snap = self.dump()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tabs(snap)[0]["name"], "in-mux")
+
+    def test_mux_down_with_an_attached_window_falls_back_to_every_session(self):
+        self.session(1, "ttys001", "claude", name="in-mux")
+        self.panes[0]["tty_name"] = None  # the window mirrors a pane of the unreachable server
+        (self.tmp / "sock").touch()
+        _, _, snap = self.dump()
+        self.assertFalse((snap / "wezterm.json").exists(), "a layout without ttys loses every session")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rs.restore_wezterm(snap, False, False)
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_stale_mux_socket_is_ignored(self):
+        self.session(1, "ttys001", "claude", name="in-gui")
+        (self.tmp / "sock").touch()
+        code, _, snap = self.dump()
+        self.assertEqual((code, self.tabs(snap)[0]["name"]), (0, "in-gui"))
+
+
+class AutoDumpTest(RestoreHelpers):
+    """`dump --auto`, as launchd runs it. Snapshot names carry their time."""
+
+    def setUp(self):
+        super().setUp()
+        self.boot = 0
+        p = mock.patch.object(rs, "boot_time", lambda: self.boot); p.start(); self.addCleanup(p.stop)
+        self.now = time.mktime(time.strptime("20261216-120000", "%Y%m%d-%H%M%S"))
+        p = mock.patch.object(rs.time, "time", lambda: self.now); p.start(); self.addCleanup(p.stop)
+
+    def at(self, stamp, **flags):
+        with mock.patch.object(rs, "now_stamp", lambda: stamp):
+            return self.dump(**flags)
+
+    def boot_at(self, stamp):
+        self.boot = time.mktime(time.strptime(stamp, "%Y%m%d-%H%M%S"))
+
+    def default(self):
+        return rs.snapshot_dir(None).name
+
+    def test_auto_writes_its_own_log_and_keeps_only_the_last_run(self):
+        self.session(1, "ttys001", "claude", name="logged")
+        for stamp in ("20261216-100000", "20261216-100500"):
+            with mock.patch.object(sys, "argv", ["reboot-snapshot", "dump", "--auto", "--no-firefox"]), \
+                 mock.patch.object(rs, "now_stamp", lambda: stamp), \
+                 mock.patch.object(sys, "stdout", io.StringIO()) as out:
+                rs.main()
+            self.assertEqual(out.getvalue(), "", "launchd must have nothing left to log")
+        log = (self.state / "auto.log").read_text()
+        self.assertIn("logged", log)
+        self.assertIn("20261216-100500", log)
+        self.assertNotIn("20261216-100000", log)
+
+    def test_no_firefox_flag(self):
+        self.session(1, "ttys001", "claude")
+        with mock.patch.object(rs, "dump_firefox") as ff:
+            self.dump(no_firefox=True)
+        ff.assert_not_called()
+
+    def test_auto_without_session_records_nothing(self):
+        self.session(1, "ttys001", "claude")
+        _, _, first = self.at("20261216-100000", auto=True)
+        self.ps = {}
+        code, _, latest = self.at("20261216-100500", auto=True)
+        self.assertEqual((code, latest), (0, first))
+        self.assertEqual(len(list(self.state.glob("2026*"))), 1)
+
+    def test_restore_after_a_reboot_uses_the_last_snapshot_before_it(self):
+        self.session(1, "ttys001", "claude", name="before")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.assertEqual(self.default(), "20261216-100000-auto", "nothing dumped since the boot")
+        self.at("20261216-110500", auto=True)
+        self.at("20261216-111000", auto=True)
+        self.assertEqual(self.default(), "20261216-100000-auto")
+
+    def test_once_restored_the_latest_is_the_default_again(self):
+        self.session(1, "ttys001", "claude", name="before")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500", auto=True)
+        self.restore(rs.snapshot_dir(None))
+        self.assertEqual(self.default(), "20261216-110500-auto")
+
+    def test_failed_restore_stays_the_default(self):
+        self.session(1, "ttys001", "claude")
+        self.session(2, "ttys002", "claude")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500", auto=True)
+        self.fail_spawn = {2}
+        self.restore(rs.snapshot_dir(None))
+        self.assertEqual(self.default(), "20261216-100000-auto")
+
+    def test_second_reboot_without_dump_does_not_go_back_two_boots(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500", auto=True)
+        self.boot_at("20261216-120000")
+        self.assertEqual(self.default(), "20261216-110500-auto")
+
+    def test_pre_reboot_snapshot_expires_a_day_after_the_boot(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500", auto=True)
+        self.now = self.boot + 25 * 3600
+        self.assertEqual(self.default(), "20261216-110500-auto")
+
+    def test_manual_dump_after_a_reboot_keeps_the_pre_reboot_snapshot(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500")  # by hand, before any automatic dump of this boot
+        with mock.patch.object(rs, "KEEP_AUTO", 1):
+            for m in ("10", "15", "20"):
+                self.at(f"20261216-11{m}00", auto=True)
+        self.assertEqual(self.default(), "20261216-100000-auto")
+        self.assertTrue((self.state / "20261216-100000-auto").is_dir(), "purged before being restored")
+
+    def test_latest_renamed_by_hand_does_not_break_dump(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-100000")
+        (self.state / "20261216-100000").rename(self.state / "keep-this-one")
+        (self.state / "latest").unlink()
+        (self.state / "latest").symlink_to("keep-this-one")
+        code, _, _ = self.at("20261216-100500", auto=True)
+        self.assertEqual(code, 0)
+
+    def test_crash_while_moving_latest_keeps_the_previous_one(self):
+        self.session(1, "ttys001", "claude")
+        _, _, first = self.at("20261216-100000")
+        real_symlink_to = Path.symlink_to
+
+        def crash_on_final_name(link, target):
+            if link.name == "latest":
+                raise OSError("power lost")
+            return real_symlink_to(link, target)
+        with mock.patch.object(Path, "symlink_to", crash_on_final_name), \
+             mock.patch.object(rs.os, "replace", side_effect=OSError("power lost")), \
+             self.assertRaises(OSError):
+            self.at("20261216-100500")
+        self.assertEqual((self.state / "latest").resolve(), first)
+
+    def test_latest_by_name_wins_over_a_pending_pre_reboot_snapshot(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-113000")
+        self.assertEqual(self.default(), "20261216-100000-auto")
+        self.assertEqual(rs.snapshot_dir("latest").name, "20261216-113000")
+
+    def test_session_already_running_is_not_resumed_again(self):
+        sid1 = self.session(1, "ttys001", "claude", name="reopened-by-hand")
+        self.session(2, "ttys002", "claude", name="still-closed")
+        _, _, snap = self.at("20261216-100000")
+        self.live = {sid1}
+        out = self.restore(snap)
+        self.assertEqual(len(self.spawned), 1)
+        self.assertIn("00000002", self.spawned[0][-1])
+        self.assertIn("déjà en cours", out)
+
+    def test_pre_reboot_snapshot_reopened_by_hand_is_no_longer_the_default(self):
+        sid = self.session(1, "ttys001", "claude")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500", auto=True)
+        self.live = {sid}
+        self.assertEqual(self.default(), "20261216-110500-auto")
+
+    def test_manual_dump_is_the_default_when_no_reboot_is_pending(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-100000", auto=True)
+        self.at("20261216-103000")
+        self.assertEqual(self.default(), "20261216-103000")
+
+    def test_purge_spares_manual_and_pre_reboot_snapshots(self):
+        self.session(1, "ttys001", "claude")
+        self.at("20261216-090000")
+        self.at("20261216-100000", auto=True)
+        self.boot_at("20261216-110000")
+        with mock.patch.object(rs, "KEEP_AUTO", 2):
+            for m in ("05", "10", "15", "20"):
+                self.at(f"20261216-11{m}00", auto=True)
+        self.assertEqual(sorted(p.name for p in self.state.glob("2026*")),
+                         ["20261216-090000", "20261216-100000-auto",
+                          "20261216-111500-auto", "20261216-112000-auto"])
+
+    def test_firefox_without_argument_names_the_snapshot_instead_of_picking_it(self):
+        self.session(1, "ttys001", "claude")
+        _, _, manual = self.at("20261216-090000")
+        (manual / "firefox/p").mkdir(parents=True)
+        self.at("20261216-100000", auto=True, no_firefox=True)
+        with self.assertRaises(SystemExit) as e:
+            rs.snapshot_dir(None, firefox=True)
+        self.assertIn("restore-firefox 20261216-090000", str(e.exception.code))
+        self.assertEqual(rs.snapshot_dir("20261216-090000", firefox=True), manual)
+
+    def test_snapshot_without_layout_counts_as_restored_once_its_sessions_are(self):
+        self.session(1, "ttys001", "claude")
+        self.wezterm_fails = True
+        self.at("20261216-100000", auto=True)
+        self.wezterm_fails = False
+        self.boot_at("20261216-110000")
+        self.at("20261216-110500", auto=True)
+        self.restore(rs.snapshot_dir(None))
+        self.assertEqual(self.default(), "20261216-110500-auto")
 
 
 if __name__ == "__main__":

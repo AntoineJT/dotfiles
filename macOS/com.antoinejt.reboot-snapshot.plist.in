@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Modèle : le Makefile remplace @HOME@, que launchd ne sait pas développer. Voir REBOOT.md -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.antoinejt.reboot-snapshot</string>
+  <!-- Le script en premier : c'est le nom que les réglages macOS affichent. Il écrit son journal lui-même. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>@HOME@/.local/bin/reboot-snapshot</string>
+    <string>dump</string>
+    <string>--auto</string>
+    <string>--no-firefox</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+</dict></plist>

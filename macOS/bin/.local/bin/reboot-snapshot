@@ -11,8 +11,12 @@ dans WezTerm et les onglets Firefox, pour survivre à un redémarrage.
 Les snapshots vont dans ~/.local/state/reboot-snapshot/<horodatage>/ (lien `latest`).
 Chacun contient aussi RESTORE.md : les commandes à taper à la main si ce script
 ne tourne plus après la mise à jour.
+
+Un agent launchd lance `dump --auto --no-firefox` toutes les 5 minutes. Après un
+reboot, `restore` sans argument reprend le dernier snapshot pris avant ce reboot.
+Installation et dépannage : macOS/REBOOT.md dans les dotfiles.
 """
-import argparse, datetime, glob, json, os, shlex, shutil, subprocess, sys, time
+import argparse, contextlib, datetime, glob, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -27,11 +31,14 @@ REPLAY_ALONE = {"--chrome", "--dangerously-skip-permissions", "--verbose", "--id
 # Only flags whose value never holds a space: `ps` cuts `--settings '{"a": 1}'` or a
 # path with a space, and a cut value would make the resumed claude exit at once.
 REPLAY_WITH_VALUE = {"--model", "--permission-mode", "--agent"}
+MUX_SOCK = HOME / ".local/share/wezterm/sock"  # default socket of `unix_domains`
+KEEP_AUTO = 24  # automatic snapshots kept: two hours at one every 5 minutes
+PENDING_HOURS = 24  # after that, the boot's snapshot is no longer restore's default
 C_LOCALE = {**os.environ, "LC_ALL": "C"}  # ps prints dates in the user's locale otherwise
 
 
-def run(cmd, env=None):
-    return subprocess.run(cmd, capture_output=True, text=True, check=True, env=env).stdout
+def run(cmd, env=None, timeout=None):
+    return subprocess.run(cmd, capture_output=True, text=True, check=True, env=env, timeout=timeout).stdout
 
 
 def wezterm():
@@ -85,6 +92,11 @@ def live_claude_sessions():
     return by_tty, others
 
 
+def live_session_ids():
+    return {s["sessionId"] for ss, others in [live_claude_sessions()]
+            for s in [*others, *(x for v in ss.values() for x in v)]}
+
+
 def extra_flags(args):
     """Flags worth replaying on resume, read from `ps` output.
 
@@ -111,14 +123,50 @@ def transcript_exists(sid):
     return bool(glob.glob(str(CLAUDE_PROJECTS / "*" / f"{sid}.jsonl")))
 
 
+def list_panes():
+    """Panes of the multiplexer server and of the window, each one once.
+
+    A window attached to the server mirrors its panes with a null tty_name, so the
+    server is asked directly. --no-auto-start: listing must never start a server.
+    """
+    cmd = [wezterm(), "cli", "--no-auto-start", "list", "--format", "json"]
+    env = {k: v for k, v in os.environ.items() if k not in ("WEZTERM_UNIX_SOCKET", "WEZTERM_PANE")}
+    sources, error = [], None
+    if MUX_SOCK.exists():
+        sources.append(("mux", {**env, "WEZTERM_UNIX_SOCKET": str(MUX_SOCK)}))
+    sources.append(("gui", env))
+    panes, ttys, answered = [], set(), set()
+    for source, source_env in sources:
+        try:
+            found = json.loads(run(cmd, env=source_env, timeout=20))
+        except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as e:
+            error = e  # stale socket, or window closed: the other source may answer
+            continue
+        answered.add(source)
+        # `cli list` gives each window's tabs in their visual order; tab_id is creation order.
+        for p in sorted(found, key=lambda p: p["window_id"]):
+            tty = p.get("tty_name")
+            if tty in ttys or (not tty and source == "gui" and "mux" in answered):
+                continue
+            if tty:
+                ttys.add(tty)
+            # Both sources number from 0.
+            panes.append({**p, "window_id": f"{source}-{p['window_id']}", "pane_id": f"{source}-{p['pane_id']}"})
+    if not answered:
+        raise error
+    if any(not p.get("tty_name") for p in panes):
+        # Only a window mirroring an unreachable server reports no tty: without ttys no
+        # session finds its tab, and restore must reopen them all from unmatched.json.
+        raise RuntimeError(f"serveur du multiplexeur injoignable ({error})")
+    return panes
+
+
 def dump_wezterm(snap):
     by_tty, others = live_claude_sessions()
     # Every live session first: whatever fails below, RESTORE.md and `restore` still have them.
     write_unmatched(snap, others + [s for ss in by_tty.values() for s in ss])
-    panes = json.loads(run([wezterm(), "cli", "list", "--format", "json"]))
     tabs = []
-    # `cli list` gives each window's tabs in their visual order; tab_id is creation order.
-    for p in sorted(panes, key=lambda p: p["window_id"]):
+    for p in list_panes():
         cwd = unquote(urlparse(p.get("cwd") or "").path) or str(HOME)
         base = {"window_id": p["window_id"], "tab_id": p["tab_id"], "pane_id": p["pane_id"],
                 "title": p.get("title", ""), "cwd": cwd}
@@ -169,6 +217,7 @@ def restore_wezterm(snap, dry_run, include_shells, again=False):
     wz = wezterm()
     new_window_for = {}  # old window_id -> new window_id (None: current window)
     seen, failed = set(), []
+    live = live_session_ids()  # resumed twice, two claude would write one transcript
     for t in tabs:
         sid = t.get("session_id")
         if not sid and not include_shells:
@@ -180,6 +229,9 @@ def restore_wezterm(snap, dry_run, include_shells, again=False):
             seen.add(sid)
             if sid in done:
                 print(f"  (déjà rouvert : {t.get('name')} {sid[:8]})")
+                continue
+            if sid in live:
+                print(f"  (déjà en cours : {t.get('name')} {sid[:8]})")
                 continue
             cmd = shlex.join(resume_cmd(t))
             # Keep the tab alive with a shell once claude exits.
@@ -422,8 +474,85 @@ def restore_firefox(snap, profile, urls_only):
 
 # ---------------------------------------------------------------- CLI
 
-def snapshot_dir(arg):
-    p = Path(arg) if arg else STATE / "latest"
+def now_stamp():
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def boot_time():
+    """Epoch seconds of the last boot, 0 when unknown."""
+    try:
+        return int(re.search(r"sec = (\d+)", run(["/usr/sbin/sysctl", "-n", "kern.boottime"])).group(1))
+    except (subprocess.SubprocessError, OSError, AttributeError):
+        return 0
+
+
+def before_boot(snap):
+    """From the name: a directory's mtime moves when `restore` writes into it."""
+    try:
+        return time.mktime(time.strptime(snap.name[:15], "%Y%m%d-%H%M%S")) < boot_time()
+    except ValueError:
+        return False  # renamed by hand: never taken for the pre-reboot snapshot
+
+
+def fully_restored(snap):
+    """Every session restore_wezterm would reopen from this snapshot runs or was reopened."""
+    try:
+        done = set(json.loads((snap / "restored.json").read_text())) \
+            if (snap / "restored.json").exists() else set()
+        if (snap / "wezterm.json").exists():
+            sids = [t.get("session_id") for t in json.loads((snap / "wezterm.json").read_text())]
+        else:  # the layout was unreadable: restore reopens the interactive sessions
+            sids = [u["session_id"] for u in json.loads((snap / "unmatched.json").read_text())
+                    if u.get("kind") == "interactive"]
+    except (OSError, json.JSONDecodeError, KeyError):
+        return False
+    pending = [sid for sid in sids if sid and sid not in done]
+    return not pending or not set(pending) - live_session_ids()
+
+
+def set_link(name, target):
+    """Swapped in one rename: a crash must never leave restore without its link."""
+    link = STATE / name
+    if not target:
+        if link.is_symlink():
+            link.unlink()
+        return
+    tmp = STATE / f".{name}.tmp"
+    if tmp.is_symlink():
+        tmp.unlink()
+    tmp.symlink_to(target)
+    try:
+        os.replace(tmp, link)
+    except OSError:
+        tmp.unlink()
+        raise
+
+
+def default_snapshot():
+    """`latest`, unless a snapshot from before a recent reboot still has sessions to reopen."""
+    latest, pending = STATE / "latest", STATE / "before-reboot"
+    if pending.exists() and latest.exists() and not before_boot(latest.resolve()) \
+            and time.time() - boot_time() < PENDING_HOURS * 3600 and not fully_restored(pending):
+        return pending
+    return latest
+
+
+def purge_auto():
+    linked = {(STATE / n).resolve() for n in ("latest", "before-reboot")}
+    autos = sorted(d for d in STATE.glob("*-auto*") if re.fullmatch(r"\d{8}-\d{6}-auto(-\d+)?", d.name))
+    for d in autos[:-KEEP_AUTO]:
+        if d.resolve() not in linked:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def snapshot_dir(arg, firefox=False):
+    p = Path(arg) if arg else default_snapshot()
+    if firefox and not arg and not (p / "firefox").is_dir():  # automatic dumps skip Firefox
+        # Never picked silently: it may be weeks old and it overwrites Firefox's session.
+        with_ff = sorted(d.parent.name for d in STATE.glob("[0-9]*/firefox"))
+        sys.exit(f"Le snapshot {p.resolve().name} n'a pas Firefox (sauvegarde automatique)."
+                 + (f"\nLe plus récent qui l'a : reboot-snapshot restore-firefox {with_ff[-1]}"
+                    if with_ff else "\nAucun snapshot ne contient Firefox."))
     if arg and not p.exists():
         p = STATE / arg  # a bare timestamp, as listed in the snapshots folder
     if not p.exists():
@@ -465,7 +594,8 @@ def write_restore_md(snap, tabs, unmatched, ff, errors):
 
 
 def cmd_dump(a):
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    auto = getattr(a, "auto", False)
+    stamp = now_stamp() + ("-auto" if auto else "")
     snap, n = STATE / stamp, 1
     while snap.exists():  # two dumps in the same second
         snap, n = STATE / f"{stamp}-{n}", n + 1
@@ -479,6 +609,10 @@ def cmd_dump(a):
         if (snap / "unmatched.json").exists():  # sessions found before WezTerm failed
             unmatched = json.loads((snap / "unmatched.json").read_text())
     claude = [t for t in tabs if "session_id" in t]
+    if auto and not claude and not any(u["kind"] == "interactive" for u in unmatched):
+        shutil.rmtree(snap)
+        print("Aucune session Claude ouverte : snapshot automatique non enregistré.")
+        return
     print(f"WezTerm : {len(tabs)} onglets, dont {len(claude)} sessions Claude")
     for t in claude:
         warn = "" if t["transcript_found"] else "  ⚠️ transcript introuvable, reprise par nom"
@@ -488,18 +622,22 @@ def cmd_dump(a):
         print(unmatched_heading(snap) + " :")
         for u in unmatched:
             print(f"  - {u['name'] or '(sans nom)':45s} {u['session_id']}  ({u['kind']})")
-    try:
-        ff, ff_problems = dump_firefox(snap)
-        errors += ff_problems
-    except Exception as e:
-        errors.append(f"Firefox : {e}")
+    if not getattr(a, "no_firefox", False):
+        try:
+            ff, ff_problems = dump_firefox(snap)
+            errors += ff_problems
+        except Exception as e:
+            errors.append(f"Firefox : {e}")
     for name, count, wins in ff:
         print(f"Firefox {name} : {count} onglets dans {wins} fenêtres")
     write_restore_md(snap, tabs, unmatched, ff, errors)
     latest = STATE / "latest"
-    if latest.is_symlink() or latest.exists():
-        latest.unlink()
-    latest.symlink_to(snap.name)
+    # Never cleared here: it stops being the default once restored or a day after the boot.
+    if latest.exists() and before_boot(latest.resolve()):
+        set_link("before-reboot", latest.resolve().name)
+    set_link("latest", snap.name)
+    if auto:
+        purge_auto()
     print(f"\nSnapshot : {snap}\nAide-mémoire : {snap / 'RESTORE.md'}")
     if errors:
         print("\n⚠️ Snapshot incomplet :")
@@ -511,7 +649,10 @@ def cmd_dump(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("dump")
+    d = sub.add_parser("dump")
+    d.add_argument("--no-firefox", action="store_true", help="ne sauvegarde pas les onglets Firefox")
+    d.add_argument("--auto", action="store_true",
+                   help="mode launchd : n'enregistre rien sans session Claude, purge les anciens automatiques")
     s = sub.add_parser("show"); s.add_argument("snapshot", nargs="?")
     r = sub.add_parser("restore")
     r.add_argument("snapshot", nargs="?")
@@ -526,14 +667,27 @@ def main():
     f.add_argument("--urls", action="store_true",
                    help="rouvre les URL une à une au lieu de remettre le fichier de session")
     a = ap.parse_args()
-    if a.cmd == "dump":
+    if a.cmd == "dump" and a.auto:
+        # launchd's StandardOutPath would only append: the log keeps the last run alone.
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(STATE / "auto.log", "w") as log, \
+                contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            try:
+                cmd_dump(a)
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    print(f"\nCode de sortie : {e.code}")
+                raise
+    elif a.cmd == "dump":
         cmd_dump(a)
     elif a.cmd == "show":
         print((snapshot_dir(a.snapshot) / "RESTORE.md").read_text())
     elif a.cmd == "restore":
-        restore_wezterm(snapshot_dir(a.snapshot), a.dry_run, a.with_shells, a.again)
+        snap = snapshot_dir(a.snapshot)
+        print(f"Snapshot : {snap.name}  (autres : {STATE})")
+        restore_wezterm(snap, a.dry_run, a.with_shells, a.again)
     elif a.cmd == "restore-firefox":
-        restore_firefox(snapshot_dir(a.snapshot), a.profile, a.urls)
+        restore_firefox(snapshot_dir(a.snapshot, firefox=True), a.profile, a.urls)
 
 
 if __name__ == "__main__":
