@@ -55,6 +55,10 @@ cask "zed" # text editor, great for developing in rust
 # Documentation/Notes Tools
 cask "obsidian" # personal notes
 
+# My personal tools
+tap "antoinejt/ma-veille"
+brew "antoinejt/ma-veille/ma-veille", trusted: true, restart_service: :changed
+
 # Utilities
 brew "bat" # enhanced cat, aliased in zsh cfg
 brew "eza" # non retro-compatible ls/tree alternative, used in zsh cfg
